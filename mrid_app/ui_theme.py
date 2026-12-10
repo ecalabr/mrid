@@ -9,6 +9,7 @@ All MRID windows share:
 """
 
 import collections
+import os
 import sys
 import threading
 import tkinter as tk
@@ -361,13 +362,21 @@ def _use_proportional_fallback_font(window):
 # to begin), neither can proceed and the app hangs. So off the main thread these
 # finalizers are queued instead, and the main thread runs them from the event
 # loop shortly after.
+#
+# A process forked from the app (e.g. a multiprocessing worker) inherits these
+# objects but not a working Tcl: its call would wait forever for a Tcl thread
+# that does not exist there. In a forked process they are dropped without
+# touching Tcl; the parent still owns and frees the real resources.
 
 _deferred_finalizers = collections.deque()
 _finalizer_guard_installed = False
+_tcl_owner_pid = None
 
 
 def _main_thread_finalizer(original):
     def __del__(self):
+        if os.getpid() != _tcl_owner_pid:
+            return   # forked process: never call the parent's Tcl
         # get_ident(), not current_thread(): this can run while a thread is
         # still starting, before threading has registered it.
         if threading.get_ident() == threading.main_thread().ident:
@@ -393,11 +402,12 @@ def _run_deferred_finalizers(root):
 
 def guard_tk_finalizers(root):
     """Make Tk variables, fonts and images release their Tcl resources on the
-    main thread only (see the note above). Call once with the application's
+    main thread only, and never in a forked process (see the note above). Call once with the application's
     root window; later calls are no-ops."""
-    global _finalizer_guard_installed
+    global _finalizer_guard_installed, _tcl_owner_pid
     if _finalizer_guard_installed:
         return
+    _tcl_owner_pid = os.getpid()
     classes = [tk.Variable, tk.Image, tkinter.font.Font]
     try:
         from PIL import ImageTk
@@ -517,18 +527,71 @@ def scale_thumbnail(value):
     return int(round(value * get_scale_factor() * tsf))
 
 
+# Size of Tk's Linux file dialog at UI scale 1.0; it is multiplied by the scale.
+FILE_DIALOG_SIZE = (720, 480)
+
+
+def _pin_file_dialog_size(parent):
+    """Give the Linux Tk file/directory dialog a fixed size once it appears.
+
+    Left alone, the dialog sizes itself to its contents, so its width follows
+    the length of the current path and its buttons move while browsing. A
+    window with an explicit geometry keeps it, while the user can still resize
+    it. The dialog is created and shown before it waits for the user, so this
+    runs from the event loop while it is open."""
+    try:
+        master = parent if parent is not None else tk._default_root
+        if master is None:
+            return
+        prefix = "" if str(master) == "." else str(master)
+    except Exception:
+        return
+    names = (f"{prefix}.__tk_choosedir", f"{prefix}.__tk_filedialog")
+    tries = [0]
+
+    def apply():
+        try:
+            for w in names:
+                if (master.tk.getboolean(master.tk.call("winfo", "exists", w))
+                        and master.tk.call("wm", "state", w) == "normal"):
+                    break
+            else:
+                tries[0] += 1
+                if tries[0] < 100:
+                    master.after(20, apply)
+                return
+            scale = get_scale_factor()
+            screen_w, screen_h = master.winfo_screenwidth(), master.winfo_screenheight()
+            width = min(int(FILE_DIALOG_SIZE[0] * scale), int(screen_w * 0.9))
+            req_h = int(master.tk.call("winfo", "reqheight", w))
+            height = min(max(int(FILE_DIALOG_SIZE[1] * scale), req_h), int(screen_h * 0.9))
+            # Centre over the window that opened it, kept on screen
+            top = master.winfo_toplevel()
+            x = top.winfo_rootx() + (top.winfo_width() - width) // 2
+            y = top.winfo_rooty() + (top.winfo_height() - height) // 2
+            x = max(0, min(x, screen_w - width))
+            y = max(0, min(y, screen_h - height))
+            master.tk.call("wm", "geometry", w, f"{width}x{height}+{x}+{y}")
+        except Exception:
+            pass
+
+    master.after(0, apply)
+
+
 def run_scaled_file_dialog(dialog_func, **kwargs):
-    """Run a tkinter.filedialog function with HiDPI-friendly sizing on Linux.
+    """Run a tkinter.filedialog function with display-friendly sizing on Linux.
 
     macOS and Windows use native file choosers that already honor the display,
     but on Linux tkinter falls back to a pure-Tk dialog that ignores
-    CustomTkinter's scaling and looks tiny on HiDPI screens. There, temporarily
-    enlarge Tk's named fonts by the scale factor so the dialog (which sizes
-    itself to its text) is legible, then restore them. Elsewhere, just call the
-    dialog unchanged."""
+    CustomTkinter's scaling and sizes itself to its contents. There, give the
+    dialog a fixed size for the display (so it does not change width with the
+    current path) and, on HiDPI screens, temporarily enlarge Tk's named fonts
+    by the scale factor so its text is legible, then restore them. Elsewhere,
+    just call the dialog unchanged."""
     if not sys.platform.startswith("linux"):
         return dialog_func(**kwargs)
 
+    _pin_file_dialog_size(kwargs.get("parent"))
     scale = get_scale_factor()
     if scale <= 1.05:
         return dialog_func(**kwargs)

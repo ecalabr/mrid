@@ -67,3 +67,78 @@ def test_init_scaling_bounds():
     except Exception:
         # No display available (e.g. headless CI) — nothing to verify
         pass
+
+
+_FILE_DIALOG_SCENARIO = r"""
+import sys, tkinter as tk
+sys.path.insert(0, {repo!r})
+from tkinter import filedialog
+try:
+    import customtkinter as ctk
+    from mrid_app import ui_theme
+    root = ctk.CTk()
+except tk.TclError:
+    print("NO_DISPLAY"); sys.exit(0)
+ui_theme.init_scaling(root)
+kind = {kind!r}
+fn = filedialog.askdirectory if kind == "dir" else filedialog.askopenfilename
+w = ".__tk_choosedir" if kind == "dir" else ".__tk_filedialog"
+var = "::tk::dialog::file::" + w[1:] + "(selectPath)"
+paths = ["/", {short!r}, {long!r}]
+sizes = []
+
+def size():
+    root.update()
+    return root.tk.call("winfo", "width", w), root.tk.call("winfo", "height", w)
+
+def wait_open():
+    if (not root.tk.getboolean(root.tk.call("winfo", "exists", w))
+            or root.tk.call("wm", "state", w) != "normal"):
+        root.after(50, wait_open); return
+    root.after(300, browse, 0)
+
+def browse(i):                       # what clicking through folders does
+    if i < len(paths):
+        root.tk.call("set", var, paths[i])
+        sizes.append(size())
+        root.after(100, browse, i + 1); return
+    root.tk.eval("set ::tk::Priv(selectFilePath) {{}}")   # close the dialog
+    print("SIZES", sizes, flush=True)
+    base = getattr(ui_theme, "FILE_DIALOG_SIZE", (0, 0))
+    print("EXPECTED", [min(int(d * ui_theme.get_scale_factor()), int(s * 0.9)) for d, s in
+                       zip(base, (root.winfo_screenwidth(), root.winfo_screenheight()))], flush=True)
+
+def go():
+    root.after(100, wait_open)
+    ui_theme.run_scaled_file_dialog(fn, parent=root, initialdir="/")
+    root.destroy()
+
+root.after(200, go)
+root.mainloop()
+"""
+
+
+def test_linux_file_dialog_keeps_its_size_while_browsing():
+    """Tk's Linux file dialog sizes itself to its contents, including the
+    current path; run_scaled_file_dialog gives it a fixed, display-scaled size."""
+    import ast
+    import os
+    import subprocess
+    import sys
+    if not sys.platform.startswith("linux"):
+        return
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    long_path = os.path.dirname(os.path.abspath(__file__))   # the tests folder
+    for kind in ("dir", "file"):
+        code = _FILE_DIALOG_SCENARIO.format(repo=repo, kind=kind, short="/tmp", long=long_path)
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                             timeout=60).stdout
+        if "NO_DISPLAY" in out:
+            print("      (skipped: no display)")
+            return
+        sizes = ast.literal_eval(out.split("SIZES", 1)[1].splitlines()[0].strip())
+        expected = ast.literal_eval(out.split("EXPECTED", 1)[1].splitlines()[0].strip())
+        assert len(set(sizes)) == 1, f"{kind} dialog changed size while browsing: {sizes}"
+        width, height = sizes[0]
+        assert width == expected[0], (kind, sizes, expected)
+        assert height >= expected[1], (kind, sizes, expected)

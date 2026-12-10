@@ -7,6 +7,10 @@ main thread is waiting on that thread at the time (Thread.start() waits for the
 new thread to begin), the app hangs. ui_theme.guard_tk_finalizers defers such
 finalizers to the main thread.
 
+A process forked from the app (a multiprocessing worker started from a
+background thread, as the DICOM scan does) inherits such objects but not a
+working Tcl, so its garbage collector must drop them without calling Tcl.
+
 Each scenario runs in a subprocess so a regression shows up as a timeout rather
 than hanging the test run.
 """
@@ -120,3 +124,78 @@ def test_main_thread_finalization_is_immediate():
         assert not ui_theme._deferred_finalizers
     finally:
         root.destroy()
+
+
+_FORK_SCENARIO = r"""
+import gc, os, sys, threading, time, tkinter as tk
+sys.path.insert(0, {repo!r})
+try:
+    root = tk.Tk()
+except tk.TclError:
+    print("NO_DISPLAY"); sys.exit(0)
+root.withdraw()
+print("THREADED", root.tk.eval("set tcl_platform(threaded)"), flush=True)
+if {guard}:
+    from mrid_app import ui_theme
+    ui_theme.guard_tk_finalizers(root)
+gc.disable()
+
+class Cycle: pass
+c = Cycle(); c.me = c
+c.var = tk.BooleanVar(root, value=False)   # like a closed dialog's checkbox
+name = c.var._name
+del c
+
+def work():                                 # like the scan starting its pool
+    pid = os.fork()
+    if pid == 0:
+        gc.collect()                        # a worker's automatic collection
+        os._exit(0)
+    for _ in range(50):
+        if os.waitpid(pid, os.WNOHANG)[0]:
+            print("CHILD_DONE", flush=True)
+            break
+        time.sleep(0.1)
+    else:
+        print("CHILD_HUNG", flush=True)
+        os.kill(pid, 9); os.waitpid(pid, 0)
+    root.after(0, finish)
+
+def finish():
+    gc.collect()                            # the parent still frees it
+    root.update()
+    print("PARENT_RELEASED", not root.tk.getboolean(root.tk.call("info", "exists", name)), flush=True)
+    root.destroy()
+
+root.after(200, lambda: threading.Thread(target=work, daemon=True).start())
+root.mainloop()
+"""
+
+
+def _run_fork(guard):
+    code = _FORK_SCENARIO.format(repo=REPO, guard=guard)
+    proc = subprocess.run([sys.executable, "-W", "ignore", "-c", code], capture_output=True,
+                          text=True, timeout=60)
+    return proc.stdout
+
+
+def test_forked_worker_does_not_hang_on_tk_garbage():
+    if not hasattr(os, "fork"):
+        return
+    out = _run_fork(guard=True)
+    if "NO_DISPLAY" in out:
+        print("      (skipped: no display)")
+        return
+    assert "CHILD_DONE" in out, f"a forked process hung freeing Tk garbage:\n{out}"
+    assert "PARENT_RELEASED True" in out, out
+
+
+def test_premise_forked_worker_hangs_without_the_guard():
+    """Confirms the fork scenario really exercises the hang."""
+    if not hasattr(os, "fork"):
+        return
+    out = _run_fork(guard=False)
+    if "NO_DISPLAY" in out or "THREADED 0" in out:
+        print("      (skipped: needs a display and a threaded Tcl)")
+        return
+    assert "CHILD_HUNG" in out, out
