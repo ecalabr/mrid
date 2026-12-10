@@ -572,10 +572,57 @@ def _pin_file_dialog_size(parent):
             x = max(0, min(x, screen_w - width))
             y = max(0, min(y, screen_h - height))
             master.tk.call("wm", "geometry", w, f"{width}x{height}+{x}+{y}")
+            # The file list's font (see _scale_file_dialog_fonts); relist the
+            # folder so the entries are drawn with it
+            if "MridFileDialogIconFont" in _file_dialog_font_objects:
+                icons = f"{w}.contents.icons"
+                if str(master.tk.call(icons, "cget", "-font")) != "MridFileDialogIconFont":
+                    master.tk.call(icons, "configure", "-font", "MridFileDialogIconFont")
+                    master.tk.call("::tk::dialog::file::UpdateWhenIdle", w)
         except Exception:
             pass
 
     master.after(0, apply)
+
+
+# Fonts of the Linux Tk file dialog, scaled from Tk's defaults: {name: base font}
+_FILE_DIALOG_FONTS = {"MridFileDialogFont": "TkDefaultFont",
+                      "MridFileDialogTextFont": "TkTextFont",
+                      "MridFileDialogIconFont": "TkIconFont"}
+_file_dialog_font_objects = {}
+
+
+def _scale_file_dialog_fonts(master, scale):
+    """Give Tk's Linux file/directory dialog its own fonts, scaled for the display.
+
+    The dialog is built from ttk widgets that use Tk's shared default fonts.
+    Enlarging those shared fonts instead would make Tk re-measure every widget
+    in the app, so the main window would briefly resize and stall each time a
+    dialog closes. Here the option database gives just the dialog's widgets
+    styles and fonts of their own when the dialog is built; the file list,
+    which does not read the option database, gets its font once the dialog is
+    shown (see _pin_file_dialog_size)."""
+    import tkinter.font as tkfont
+    from tkinter import ttk
+    for name, base in _FILE_DIALOG_FONTS.items():
+        base_font = tkfont.nametofont(base, root=master)
+        size = base_font.cget("size") or 10
+        sign = -1 if size < 0 else 1
+        scaled = sign * max(8, int(round(abs(size) * scale)))
+        font = _file_dialog_font_objects.get(name)
+        if font is None:
+            spec = base_font.actual()
+            spec["size"] = scaled
+            # Kept referenced: a named font is deleted with its Font object
+            _file_dialog_font_objects[name] = tkfont.Font(root=master, name=name, **spec)
+        elif font.cget("size") != scaled:
+            font.configure(size=scaled)   # only when the UI scale changed
+    style = ttk.Style(master)
+    for dialog in ("__tk_choosedir", "__tk_filedialog"):
+        for cls in ("TLabel", "TButton", "TMenubutton", "TCheckbutton"):
+            style.configure(f"MridFileDialog.{cls}", font="MridFileDialogFont")
+            master.option_add(f"*{dialog}*{cls}.style", f"MridFileDialog.{cls}")
+        master.option_add(f"*{dialog}*TEntry.font", "MridFileDialogTextFont")
 
 
 def run_scaled_file_dialog(dialog_func, **kwargs):
@@ -585,39 +632,20 @@ def run_scaled_file_dialog(dialog_func, **kwargs):
     but on Linux tkinter falls back to a pure-Tk dialog that ignores
     CustomTkinter's scaling and sizes itself to its contents. There, give the
     dialog a fixed size for the display (so it does not change width with the
-    current path) and, on HiDPI screens, temporarily enlarge Tk's named fonts
-    by the scale factor so its text is legible, then restore them. Elsewhere,
-    just call the dialog unchanged."""
+    current path) and, on HiDPI screens, fonts of its own scaled by the UI
+    scale so its text is legible. Elsewhere, just call the dialog unchanged."""
     if not sys.platform.startswith("linux"):
         return dialog_func(**kwargs)
 
-    _pin_file_dialog_size(kwargs.get("parent"))
+    parent = kwargs.get("parent")
+    _pin_file_dialog_size(parent)
     scale = get_scale_factor()
-    if scale <= 1.05:
-        return dialog_func(**kwargs)
-
-    import tkinter.font as tkfont
-    font_names = ("TkDefaultFont", "TkTextFont", "TkHeadingFont", "TkIconFont",
-                  "TkSmallCaptionFont", "TkTooltipFont", "TkFixedFont")
-    saved = {}
-    try:
-        for name in font_names:
-            try:
-                f = tkfont.nametofont(name)
-                size = f.cget("size")
-                if size:
-                    saved[name] = size
-                    sign = -1 if size < 0 else 1
-                    f.configure(size=sign * max(8, int(round(abs(size) * scale))))
-            except Exception:
-                pass
-        return dialog_func(**kwargs)
-    finally:
-        for name, size in saved.items():
-            try:
-                tkfont.nametofont(name).configure(size=size)
-            except Exception:
-                pass
+    if scale > 1.05:
+        try:
+            _scale_file_dialog_fonts(parent if parent is not None else tk._default_root, scale)
+        except Exception as e:
+            logger.debug(f"Could not scale the file dialog fonts: {e}")
+    return dialog_func(**kwargs)
 
 
 def cascade(window, parent=None, step=CASCADE_STEP):

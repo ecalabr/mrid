@@ -86,6 +86,8 @@ w = ".__tk_choosedir" if kind == "dir" else ".__tk_filedialog"
 var = "::tk::dialog::file::" + w[1:] + "(selectPath)"
 paths = ["/", {short!r}, {long!r}]
 sizes = []
+SHARED = ("TkDefaultFont", "TkTextFont", "TkIconFont")
+shared_before = [root.tk.call("font", "configure", f, "-size") for f in SHARED]
 
 def size():
     root.update()
@@ -98,6 +100,14 @@ def wait_open():
     root.after(300, browse, 0)
 
 def browse(i):                       # what clicking through folders does
+    if i == 0:
+        t = root.tk
+        shared_open = [t.call("font", "configure", f, "-size") for f in SHARED]
+        print("SHARED_UNCHANGED", shared_open == shared_before, flush=True)
+        if ui_theme.get_scale_factor() > 1.05:
+            ok_font = t.call("ttk::style", "lookup", t.call(w + ".contents.f2.ok", "cget", "-style"), "-font")
+            print("DIALOG_FONTS", str(ok_font), str(t.call(w + ".contents.f2.ent", "cget", "-font")),
+                  str(t.call(w + ".contents.icons", "cget", "-font")), flush=True)
     if i < len(paths):
         root.tk.call("set", var, paths[i])
         sizes.append(size())
@@ -120,7 +130,8 @@ root.mainloop()
 
 def test_linux_file_dialog_keeps_its_size_while_browsing():
     """Tk's Linux file dialog sizes itself to its contents, including the
-    current path; run_scaled_file_dialog gives it a fixed, display-scaled size."""
+    current path; run_scaled_file_dialog gives it a fixed, display-scaled size,
+    and scaled fonts of its own rather than enlarging Tk's shared fonts."""
     import ast
     import os
     import subprocess
@@ -142,3 +153,10 @@ def test_linux_file_dialog_keeps_its_size_while_browsing():
         width, height = sizes[0]
         assert width == expected[0], (kind, sizes, expected)
         assert height >= expected[1], (kind, sizes, expected)
+        # Changing Tk's shared fonts makes Tk re-measure every widget in the
+        # app, so the main window would resize when the dialog closes
+        assert "SHARED_UNCHANGED True" in out, (kind, out)
+        if "DIALOG_FONTS" in out:   # HiDPI display: the dialog has its own fonts
+            fonts = out.split("DIALOG_FONTS", 1)[1].split()[:3]
+            assert fonts == ["MridFileDialogFont", "MridFileDialogTextFont",
+                             "MridFileDialogIconFont"], (kind, fonts)
